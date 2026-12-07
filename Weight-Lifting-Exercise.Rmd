@@ -1,0 +1,165 @@
+---
+title: "Prediction Assignment Writeup: Weight Lifting Exercise"
+author: "Julieta Carrizo"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    theme: readable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, cache = TRUE)
+```
+
+## 1. Summary
+
+Using accelerometer data from the belt, forearm, arm and dumbbell of 6 participants, the goal is to predict **how well** a barbell lift was performed (variable `classe`: A = correct execution, B-E = four common mistakes). I cleaned the data, trained a Random Forest with 5-fold cross-validation, held out 30% of the training data to estimate the out-of-sample error, and used the final model to predict the 20 test cases.
+
+Data source: Velloso, E.; Bulling, A.; Gellersen, H.; Ugulino, W.; Fuks, H. *Qualitative Activity Recognition of Weight Lifting Exercises*. Proceedings of the 4th International Conference in Cooperation with SIGCHI (Augmented Human '13). Stuttgart, 2013. http://groupware.les.inf.puc-rio.br/har
+
+## 2. Loading the data
+
+```{r load}
+library(caret)
+library(ggplot2)
+
+train_url <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-training.csv"
+test_url  <- "https://d396qusza40orc.cloudfront.net/predmachlearn/pml-testing.csv"
+
+na_codes <- c("NA", "", "#DIV/0!")
+training <- read.csv(train_url, na.strings = na_codes)
+testing  <- read.csv(test_url,  na.strings = na_codes)
+
+dim(training)
+```
+
+## 3. Cleaning and feature selection
+
+Many columns are summary statistics (kurtosis, skewness, max, min...) that are almost entirely `NA`, so I removed every column with more than 90% missing values. I also removed the first seven columns (row index, user name, time stamps and window identifiers): they are not sensor measurements, and using them would let the model learn *who* performed the lift and *when* instead of *how*, which would not generalise to new people. Finally, I removed near-zero-variance predictors.
+
+```{r clean}
+na_share <- colMeans(is.na(training))
+training <- training[, na_share < 0.9]
+training <- training[, -(1:7)]
+
+nzv <- nearZeroVar(training)
+if (length(nzv) > 0) training <- training[, -nzv]
+
+training$classe <- factor(training$classe)
+
+predictors    <- setdiff(names(training), "classe")
+testing_clean <- testing[, predictors]
+```
+
+After cleaning, `r length(predictors)` predictors remain.
+
+```{r fig1, fig.height=3.5, fig.width=6}
+ggplot(training, aes(classe, fill = classe)) +
+  geom_bar() +
+  labs(title = "Figure 1. Distribution of classe", x = "classe", y = "count") +
+  theme_minimal() + theme(legend.position = "none")
+```
+
+Class A (correct execution) is the most frequent, but the classes are reasonably balanced, so accuracy is an appropriate metric.
+
+## 4. Data split and cross-validation
+
+I split the cleaned data into 70% for training and 30% for validation. The validation set is never used for training or tuning, so it gives an honest estimate of the out-of-sample error. Inside the training portion I use **5-fold cross-validation** (the training data is split into 5 parts; the model is trained on 4 and tested on the remaining one, rotating 5 times) to compare models and choose the tuning parameter `mtry`.
+
+```{r split}
+set.seed(2026)
+in_train  <- createDataPartition(training$classe, p = 0.70, list = FALSE)
+train_set <- training[in_train, ]
+valid_set <- training[-in_train, ]
+
+ctrl <- trainControl(method = "cv", number = 5)
+```
+
+## 5. Models
+
+I compared two models using the same cross-validation scheme:
+
+1. **Decision tree (CART)**: a simple, interpretable baseline.
+2. **Random Forest** (fast `ranger` implementation): it handles many correlated numeric predictors, non-linear relationships and interactions without much preprocessing, and typically performs very well on sensor data.
+
+```{r models}
+set.seed(2026)
+fit_rpart <- train(classe ~ ., data = train_set, method = "rpart", trControl = ctrl)
+
+set.seed(2026)
+fit_rf <- train(classe ~ ., data = train_set, method = "ranger",
+                trControl = ctrl, importance = "impurity", verbose = FALSE)
+
+data.frame(
+  model = c("Decision tree", "Random Forest"),
+  cv_accuracy = c(max(fit_rpart$results$Accuracy), max(fit_rf$results$Accuracy))
+)
+```
+
+```{r fig2, fig.height=3.5, fig.width=6}
+plot(fit_rf, main = "Figure 2. Random Forest: CV accuracy by mtry")
+```
+
+The Random Forest is far more accurate than the single tree in cross-validation, so I chose it as the final model.
+
+## 6. Expected out-of-sample error
+
+I evaluated the chosen model once on the held-out validation set:
+
+```{r validate}
+pred_valid <- predict(fit_rf, valid_set)
+cm <- confusionMatrix(pred_valid, valid_set$classe)
+cm$overall[c("Accuracy", "AccuracyLower", "AccuracyUpper")]
+
+oos_error <- 1 - unname(cm$overall["Accuracy"])
+oos_error
+```
+
+The **expected out-of-sample error is about `r round(100 * oos_error, 2)`%** (validation accuracy `r round(100 * (1 - oos_error), 2)`%). This is consistent with the cross-validated accuracy on the training portion, which suggests the model is not overfitting. One caveat: the same 6 participants appear in both the training and validation sets, so for a completely new person the error could be somewhat higher.
+
+```{r fig3, fig.height=4, fig.width=5}
+cm_df <- as.data.frame(cm$table)
+cm_df$Result <- ifelse(cm_df$Reference == cm_df$Prediction, "Correct", "Error")
+
+ggplot(cm_df, aes(x = Reference, y = Prediction, fill = Result)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = Freq), size = 4) +
+  scale_fill_manual(values = c("Correct" = "steelblue", "Error" = "grey85")) +
+  labs(title = "Figure 3. Confusion matrix (validation set)") +
+  theme_minimal()
+```
+
+```{r fig4, fig.height=4.5, fig.width=6}
+imp <- varImp(fit_rf)$importance
+imp$variable <- rownames(imp)
+imp <- head(imp[order(-imp$Overall), ], 15)
+
+ggplot(imp, aes(reorder(variable, Overall), Overall)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Figure 4. Top 15 most important predictors",
+       x = NULL, y = "Importance") +
+  theme_minimal()
+```
+
+## 7. Final model and predictions for the 20 test cases
+
+To use all the available data, I refit the Random Forest with the selected tuning parameter on the full cleaned training set and predicted the 20 test cases.
+
+```{r final}
+set.seed(2026)
+final_fit <- train(classe ~ ., data = training, method = "ranger",
+                   trControl = trainControl(method = "none"),
+                   tuneGrid = fit_rf$bestTune, verbose = FALSE)
+
+final_pred <- predict(final_fit, testing_clean)
+data.frame(problem_id = testing$problem_id, prediction = final_pred)
+```
+
+## 8. Conclusions
+
+- Removing identifier and mostly-empty columns left `r length(predictors)` sensor-only predictors.
+- A Random Forest with 5-fold cross-validation clearly outperformed a single decision tree.
+- The held-out validation set gives an expected out-of-sample error of about `r round(100 * oos_error, 2)`%.
+- The final model, refit on all training data, was used to predict the 20 quiz cases.
